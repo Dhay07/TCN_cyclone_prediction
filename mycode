@@ -1,0 +1,523 @@
+
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn as nn
+import torch.optim as optim
+import random
+from torch.utils.data import Dataset, DataLoader
+from sklearn.preprocessing import MinMaxScaler
+from sklearn.model_selection import train_test_split
+
+# ============================================================
+# REPRODUCIBILITY
+# ============================================================
+SEED = 42
+random.seed(SEED)
+np.random.seed(SEED)
+torch.manual_seed(SEED)
+torch.cuda.manual_seed_all(SEED)
+torch.backends.cudnn.deterministic = True
+torch.backends.cudnn.benchmark = False
+
+# ============================================================
+# SETTINGS
+# ============================================================
+CSV_PATH = r"file.csv"
+BATCH_SIZE = 500000000000000
+EPOCHS = 180000000000000000000000000000000000000
+LR = 0.0010000000000000000
+KERNEL_SIZE = 20000000000000000
+DILATIONS = [1, 2]
+CHANNELS = [2, 4]
+DROPOUT = 0.1000000000000
+MAX_LEAD_STEPS = 80000000000000000
+SAVE_PATH = r"result.csv"
+
+# ============================================================
+# HAVERSINE
+# ============================================================
+def haversine(lat1, lon1, lat2, lon2):
+    R = 6371.0
+    lat1, lon1, lat2, lon2 = map(
+        np.radians, [lat1, lon1, lat2, lon2]
+    )
+    dlat = lat2 - lat1
+    dlon = lon2 - lon1
+    a = (
+        np.sin(dlat / 2)**2
+        + np.cos(lat1) * np.cos(lat2) * np.sin(dlon / 2)**2
+    )
+    return 2 * R * np.arcsin(np.sqrt(a))
+# ============================================================
+# LOAD DATA
+# ============================================================
+data = pd.read_csv(CSV_PATH)
+features = [
+enter input features here
+]
+X_all_raw = data[features].values
+y_all_raw = data[['Landfall latitude', 'Landfall longitude']].values
+cyclone_ids = data["S.No"].values
+unique_ids = np.unique(cyclone_ids)
+
+# ============================================================
+# TRAIN-TEST SPLIT (CYCLONE-WISE)
+# ============================================================
+train_ids, test_ids = train_test_split(
+    unique_ids,
+    test_size=0.3,
+    random_state=SEED
+)
+
+train_mask = np.isin(cyclone_ids, train_ids)
+test_mask = np.isin(cyclone_ids, test_ids)
+
+# ============================================================
+# NORMALIZATION (TRAIN ONLY)
+# ============================================================
+scaler_X = MinMaxScaler()
+scaler_y = MinMaxScaler()
+
+scaler_X.fit(X_all_raw[train_mask])
+scaler_y.fit(y_all_raw[train_mask])
+
+X_all = scaler_X.transform(X_all_raw)
+y_all = scaler_y.transform(y_all_raw)
+
+# ============================================================
+# BUILD MULTI-LEAD SAMPLES
+# ============================================================
+def build_samples(X, X_raw, y, cid, id_list):
+    X_list, y_list = [], []
+    lead_list, season_list = [], []
+    curr_lat_list, curr_lon_list = [], []
+    cid_list = []
+    for c in id_list:
+        idx = cid == c
+        track = X[idx]
+        track_raw = X_raw[idx]
+        landfall = y[idx][0]
+        season_c = data.loc[idx, "Season"].values[0]
+        T = len(track)
+        for k in range(0, min(MAX_LEAD_STEPS + 1, T)):
+            if T - k <= 1:
+                continue
+            X_list.append(
+                torch.tensor(track[:T-k], dtype=torch.float32)
+            )
+            y_list.append(
+                torch.tensor(landfall, dtype=torch.float32)
+            )
+            lead_list.append(k)
+            season_list.append(season_c)
+            # Current location = last available timestep
+            curr_lat_list.append(track_raw[T-k-1][0])
+            curr_lon_list.append(track_raw[T-k-1][1])
+            # Store cyclone ID for every sample
+            cid_list.append(c)
+
+    return (
+        X_list,
+        torch.stack(y_list),
+        np.array(lead_list),
+        np.array(season_list),
+        np.array(curr_lat_list),
+        np.array(curr_lon_list),
+        np.array(cid_list)
+    )
+# ============================================================
+# GENERATE TRAIN AND TEST SAMPLES
+# ============================================================
+(
+    X_train_list,
+    y_train,
+    lead_train,
+    season_train,
+    curr_lat_train,
+    curr_lon_train,
+    cid_train
+) = build_samples(
+    X_all, X_all_raw, y_all, cyclone_ids, train_ids
+)
+
+(
+    X_test_list,
+    y_test,
+    lead_test,
+    season_test,
+    curr_lat_test,
+    curr_lon_test,
+    cid_test
+) = build_samples(
+    X_all, X_all_raw, y_all, cyclone_ids, test_ids
+)
+
+# ============================================================
+# LEFT PADDING
+# ============================================================
+def left_pad(seq_list):
+    max_len = max(len(s) for s in seq_list)
+    padded = []
+    for s in seq_list:
+        pad_len = max_len - len(s)
+        pad = torch.full(
+            (pad_len, s.shape[1]), -1.0
+        )
+        padded.append(
+            torch.cat([pad, s], dim=0)
+        )
+    return torch.stack(padded)
+X_train = left_pad(X_train_list).permute(0, 2, 1)
+X_test = left_pad(X_test_list).permute(0, 2, 1)
+
+# ============================================================
+# DATASET
+# ============================================================
+class CycloneDataset(Dataset):
+
+    def __init__(
+        self, X, y, lead, season,
+        curr_lat, curr_lon, cid
+    ):
+        self.X = X
+        self.y = y
+        self.lead = lead
+        self.season = season
+        self.curr_lat = curr_lat
+        self.curr_lon = curr_lon
+        self.cid = cid
+    def __len__(self):
+        return len(self.y)
+    def __getitem__(self, idx):
+
+        return (
+            self.X[idx],
+            self.y[idx],
+            self.lead[idx],
+            self.season[idx],
+            self.curr_lat[idx],
+            self.curr_lon[idx],
+            self.cid[idx]
+        )
+
+# ============================================================
+# DATALOADERS
+# ============================================================
+train_loader = DataLoader(
+    CycloneDataset(
+        X_train,
+        y_train,
+        lead_train,
+        season_train,
+        curr_lat_train,
+        curr_lon_train,
+        cid_train
+    ),
+    batch_size=BATCH_SIZE,
+    shuffle=True
+)
+
+test_loader = DataLoader(
+    CycloneDataset(
+        X_test,
+        y_test,
+        lead_test,
+        season_test,
+        curr_lat_test,
+        curr_lon_test,
+        cid_test
+    ),
+    batch_size=BATCH_SIZE,
+    shuffle=False
+)
+
+# ============================================================
+# MODEL
+# ============================================================
+class TemporalBlock(nn.Module):
+    def __init__(self, in_ch, out_ch, k, d, dropout):
+        super().__init__()
+        padding = (k - 1) * d
+        self.conv1 = nn.Conv1d(
+            in_ch, out_ch, k,
+            padding=padding, dilation=d
+        )
+        self.conv2 = nn.Conv1d(
+            out_ch, out_ch, k,
+            padding=padding, dilation=d
+        )
+        self.conv3 = nn.Conv1d(
+            out_ch, out_ch, k,
+            padding=padding, dilation=d
+        )
+        self.relu = nn.ReLU()
+        self.dropout = nn.Dropout(dropout)
+        self.downsample = (
+            nn.Conv1d(in_ch, out_ch, 1)
+            if in_ch != out_ch else None
+        )
+
+    def forward(self, x):
+
+        out = self.conv1(x)
+        out = out[:, :, :-self.conv1.padding[0]]
+        out = self.relu(out)
+        out = self.dropout(out)
+
+        out = self.conv2(out)
+        out = out[:, :, :-self.conv2.padding[0]]
+        out = self.relu(out)
+        out = self.dropout(out)
+
+        out = self.conv3(out)
+        out = out[:, :, :-self.conv3.padding[0]]
+        out = self.relu(out)
+        out = self.dropout(out)
+
+        res = (
+            x if self.downsample is None
+            else self.downsample(x)
+        )
+
+        return out + res
+
+
+class TCN(nn.Module):
+
+    def __init__(
+        self, num_inputs, channels,
+        kernel, dilations, dropout
+    ):
+
+        super().__init__()
+
+        layers = []
+
+        for i, d in enumerate(dilations):
+
+            in_ch = (
+                num_inputs if i == 0
+                else channels[i-1]
+            )
+
+            layers.append(
+                TemporalBlock(
+                    in_ch,
+                    channels[i],
+                    kernel,
+                    d,
+                    dropout
+                )
+            )
+        self.network = nn.Sequential(*layers)
+        self.fc = nn.Linear(channels[-1], 2)
+    def forward(self, x):
+        y = self.network(x)
+        y = self.fc(y[:, :, -1])
+        return torch.sigmoid(y)
+
+# ============================================================
+# MODEL INITIALIZATION
+# ============================================================
+device = torch.device(
+    "cuda" if torch.cuda.is_available() else "cpu"
+)
+
+model = TCN(
+    X_train.shape[1],
+    CHANNELS,
+    KERNEL_SIZE,
+    DILATIONS,
+    DROPOUT
+).to(device)
+
+criterion = nn.MSELoss()
+
+optimizer = optim.SGD(
+    model.parameters(),
+    lr=LR,
+    momentum=0.9,
+    weight_decay=0.0
+)
+train_losses = []
+test_losses = []
+
+# ============================================================
+# TRAINING
+# ============================================================
+for epoch in range(EPOCHS):
+
+    # -------------------
+    # TRAIN
+    # -------------------
+    model.train()
+    train_loss = 0.0
+    for xb, yb, _, _, _, _, _ in train_loader:
+        xb = xb.to(device)
+        yb = yb.to(device)
+        optimizer.zero_grad()
+        pred = model(xb)
+        loss = criterion(pred, yb)
+        loss.backward()
+        optimizer.step()
+        train_loss += loss.item() * xb.size(0)
+    train_loss /= len(train_loader.dataset)
+    train_losses.append(train_loss)
+
+    # -------------------
+    # TEST
+    # -------------------
+    model.eval()
+    test_loss = 0.0
+    with torch.no_grad():
+
+        for xb, yb, _, _, _, _, _ in test_loader:
+
+            xb = xb.to(device)
+            yb = yb.to(device)
+            pred = model(xb)
+            loss = criterion(pred, yb)
+            test_loss += loss.item() * xb.size(0)
+    test_loss /= len(test_loader.dataset)
+    test_losses.append(test_loss)
+
+    # -------------------
+    # PRINT EVERY 20 EPOCHS
+    # -------------------
+    if epoch % 20 == 0:
+        print(
+            f"Epoch {epoch:4d} | "
+            f"Train MSE: {train_loss:.6f} | "
+            f"Test MSE: {test_loss:.6f}"
+        )
+# ============================================================
+# COLLECT PREDICTIONS
+# ============================================================
+def collect_predictions(loader, dataset_name):
+
+    model.eval()
+    preds, actuals = [], []
+    leads, seasons = [], []
+    curr_lats, curr_lons = [], []
+    cyclone_ids_out = []
+    with torch.no_grad():
+
+        for xb, yb, lb, ss, clat, clon, cid in loader:
+
+            xb = xb.to(device)
+            out = model(xb).cpu()
+            preds.append(out)
+            actuals.append(yb)
+            leads.append(lb)
+            seasons.append(ss)
+            curr_lats.append(clat)
+            curr_lons.append(clon)
+            cyclone_ids_out.append(cid)
+
+    # Convert collected batches into arrays
+    preds = torch.cat(preds).numpy()
+    actuals = torch.cat(actuals).numpy()
+    leads = np.concatenate(leads)
+    seasons = np.concatenate(seasons)
+    curr_lats = np.concatenate(curr_lats)
+    curr_lons = np.concatenate(curr_lons)
+    cyclone_ids_out = np.concatenate(cyclone_ids_out)
+
+    # Inverse normalization
+    preds_inv = scaler_y.inverse_transform(preds)
+    actual_inv = scaler_y.inverse_transform(actuals)
+
+    # Haversine distance error
+    error_km = haversine(
+        actual_inv[:, 0],
+        actual_inv[:, 1],
+        preds_inv[:, 0],
+        preds_inv[:, 1]
+    )
+
+    # Prediction dataframe
+    df = pd.DataFrame({
+        "Cyclone_ID": cyclone_ids_out,
+        "season": seasons,
+        "dataset": dataset_name,
+        "lead_hours": leads * 6,
+        "current_lat": curr_lats,
+        "current_lon": curr_lons,
+        "actual_lat": actual_inv[:, 0],
+        "actual_lon": actual_inv[:, 1],
+        "pred_lat": preds_inv[:, 0],
+        "pred_lon": preds_inv[:, 1],
+        "haversine_km": error_km
+    })
+    return df
+
+# ============================================================
+# GENERATE TRAIN AND TEST PREDICTIONS
+# ============================================================
+df_train = collect_predictions(
+    train_loader, "train"
+)
+df_test = collect_predictions(
+    test_loader, "test"
+)
+
+# ============================================================
+# COMBINE AND SORT CYCLONE-WISE
+# ============================================================
+df_all = pd.concat(
+    [df_train, df_test],
+    ignore_index=True
+)
+
+df_all = df_all.sort_values(
+    by=["Cyclone_ID", "lead_hours"],
+    ascending=[True, True]
+).reset_index(drop=True)
+
+# Save structured CSV
+df_all.to_csv(
+    SAVE_PATH,
+    index=False
+)
+
+print("\n==============================================")
+print("CYCLONE-WISE CSV SAVED SUCCESSFULLY")
+print("==============================================")
+print(f"Saved to: {SAVE_PATH}")
+
+# ============================================================
+# LEARNING CURVES
+# ============================================================
+import matplotlib.pyplot as plt
+plt.figure()
+plt.plot(train_losses, label="Train")
+plt.plot(test_losses, label="Test")
+plt.xlabel("Epoch")
+plt.ylabel("MSE")
+plt.legend()
+plt.title("Learning Curves")
+plt.show()
+# ============================================================
+# LEAD-WISE ERROR
+# ============================================================
+print("\n==============================================")
+print("Lead-wise Mean Haversine Distance Error (km)")
+print("==============================================")
+def print_leadwise_error(df, dataset_name):
+
+    print(f"\n--- {dataset_name.upper()} SET ---")
+
+    lead_groups = df.groupby(
+        "lead_hours"
+    )["haversine_km"].mean()
+
+    for lead, error in lead_groups.items():
+
+        print(
+            f"{int(lead):3d} hr : {error:.2f} km"
+        )
+# Train
+print_leadwise_error(df_train, "train")
+# Test
+print_leadwise_error(df_test, "test")
